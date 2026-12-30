@@ -154,16 +154,18 @@ class WAMQwenLoRABackbone(nn.Module):
         L = input_ids.shape[1]
 
         text_embeds = self.llm.embed_tokens(input_ids).to(dtype=dtype)  # [B, L, 896]
-        placeholders = self.placeholder_embeds.expand(B, -1, -1).to(device=device, dtype=dtype)
 
-        # [visual(1152), instruction(L), placeholders(64)]
-        inputs_embeds = torch.cat([vis_tokens, text_embeds, placeholders], dim=1)
-        vis_mask = torch.ones((B, V * N), device=device, dtype=torch.bool)
-        ph_mask = torch.ones((B, self.num_action_placeholders), device=device, dtype=torch.bool)
-        full_mask = torch.cat([vis_mask, text_mask, ph_mask], dim=1)
+        # Causal LLM: trailing action placeholders after instruction cannot affect inst_hidden;
+        # omitting them avoids wasted compute and keeps right-only padding for fast SDPA kernels.
+        inputs_embeds = torch.cat([vis_tokens, text_embeds], dim=1)  # [B, V*N + L, 896]
+        if bool(text_mask.all().item()):
+            full_mask = None
+        else:
+            vis_mask = torch.ones((B, V * N), device=device, dtype=torch.bool)
+            full_mask = torch.cat([vis_mask, text_mask], dim=1)
 
         out = self.llm(inputs_embeds=inputs_embeds, attention_mask=full_mask, use_cache=False)
-        hidden = out.last_hidden_state  # [B, 1152 + L + 64, 896]
+        hidden = out.last_hidden_state  # [B, V*N + L, 896]
         inst_hidden = hidden[:, V * N : V * N + L, :]
         return inst_hidden, text_mask
 

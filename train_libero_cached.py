@@ -347,6 +347,7 @@ def main():
     parser.add_argument("--state_noise_std", type=float, default=0.01)
     parser.add_argument("--eval_every", type=int, default=300)
     parser.add_argument("--log_every", type=int, default=25)
+    parser.add_argument("--save_steps", type=str, default="", help="Comma-separated milestone steps to snapshot as ckpt_<step>.pt")
     parser.add_argument("--grad_ckpt", action="store_true", default=False)
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--swanlab_project", type=str, default="dots2_libero")
@@ -440,6 +441,7 @@ def main():
         best_val_flow = float(ckpt.get("best_val_flow", float("inf")))
         print(f"Resumed from {args.resume} at update_step={update_step}, best_val_flow={best_val_flow:.4f}", flush=True)
 
+    save_steps = {int(s.strip()) for s in args.save_steps.split(",") if s.strip()}
     micro_step = 0
     t0 = time.time()
     start_update = update_step
@@ -562,6 +564,14 @@ def main():
                     )
 
                 acc_metrics = {k: 0.0 for k in acc_metrics}
+
+                if update_step in save_steps:
+                    snap_p = os.path.join(args.run_dir, f"ckpt_{update_step}.pt")
+                    save_checkpoint(
+                        snap_p,
+                        vlm, downstream, optimizer, scheduler, update_step, best_val_flow, vars(args), norm_stats,
+                    )
+                    print(f"  >>> [SNAPSHOT @ {update_step}] saved to {snap_p}", flush=True)
 
                 if update_step % args.eval_every == 0 or update_step == args.max_updates:
                     val_res = evaluate(vlm, downstream, loss_fn, val_loader, norm_stats, device)
