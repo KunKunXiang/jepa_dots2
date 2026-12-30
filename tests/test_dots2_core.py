@@ -172,6 +172,28 @@ def test_norm_and_euler_inference():
     print(f"[PASS] test_norm_and_euler_inference (trainable_params={sum(p.numel() for p in model.parameters())/1e6:.2f}M)")
 
 
+def test_anti_collapse_and_diagnostics():
+    model = Dots2Downstream().train()
+    loss_fn = Dots2JointLoss(w_var=0.25, w_attn_ent=0.01, detach_target_z=True)
+    batch = _make_dummy_batch(B=4)
+    out = model.forward_train(**batch)
+    target_vel = torch.randn_like(out["pred_velocity"])
+    total, metrics = loss_fn(
+        pred_z_future=out["pred_z_future"],
+        target_z_future=out["target_z_future"],
+        pred_velocity=out["pred_velocity"],
+        target_velocity=target_vel,
+        z_visual_all=out["z_visual_all"],
+        attn_weights=out["attn_weights"],
+    )
+    total.backward()
+    assert not torch.isnan(total)
+    assert "z_cos_sim" in metrics and "attn_entropy" in metrics and "loss_var" in metrics
+    assert -1.01 <= metrics["z_cos_sim"] <= 1.01
+    assert 0.0 <= metrics["attn_entropy"] <= 7.1
+    print(f"[PASS] test_anti_collapse_and_diagnostics (z_cos={metrics['z_cos_sim']:.3f}, H={metrics['attn_entropy']:.2f}, var={metrics['loss_var']:.3f})")
+
+
 if __name__ == "__main__":
     test_shapes_and_mask()
     test_language_isolation()
@@ -179,4 +201,5 @@ if __name__ == "__main__":
     test_gradient_coupling_and_lora()
     test_sigreg_anti_collapse()
     test_norm_and_euler_inference()
+    test_anti_collapse_and_diagnostics()
     print("ALL CORE UNIT TESTS PASSED!")

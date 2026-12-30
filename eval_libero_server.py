@@ -23,9 +23,22 @@ from models.dots2 import Dots2Downstream
 
 
 class Dots2LiberoPolicy:
-    def __init__(self, ckpt_path: str, device: str = "cuda:0", num_euler_steps: int = 8):
+    def __init__(
+        self,
+        ckpt_path: str,
+        device: str = "cuda:0",
+        num_euler_steps: int = 8,
+        binarize_gripper: bool = False,
+        use_rtc: bool = False,
+        rtc_replan_steps: int = 4,
+        rtc_max_guidance: float = 3.0,
+    ):
         self.device = torch.device(device)
         self.num_euler_steps = num_euler_steps
+        self.binarize_gripper = binarize_gripper
+        self.use_rtc = use_rtc
+        self.rtc_replan_steps = rtc_replan_steps
+        self.rtc_max_guidance = rtc_max_guidance
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         self.norm_stats = NormStats.from_dict(ckpt["norm_stats"])
         cfg = ckpt.get("model_cfg", {"num_views": 2, "state_dim": 8, "action_dim": 7, "action_horizon": 8})
@@ -43,11 +56,17 @@ class Dots2LiberoPolicy:
 
         self.prev_feats = None
         self.prev_state = None
-        print(f"Loaded Dots2 LIBERO policy from {ckpt_path} (update={ckpt['update_step']})", flush=True)
+        self.prev_chunk_norm = None
+        print(
+            f"Loaded Dots2 LIBERO policy from {ckpt_path} (update={ckpt['update_step']}, "
+            f"binarize_gripper={binarize_gripper}, use_rtc={use_rtc})",
+            flush=True,
+        )
 
     def reset(self):
         self.prev_feats = None
         self.prev_state = None
+        self.prev_chunk_norm = None
 
     @torch.inference_mode()
     def infer(self, agentview_u8: np.ndarray, wrist_u8: np.ndarray, state_8: np.ndarray, instruction: str) -> np.ndarray:
@@ -76,12 +95,33 @@ class Dots2LiberoPolicy:
             ctx = self.downstream.build_context(
                 b17_prev, b23_prev, b17_cur, b23_cur, st_prev, st_t, inst_hidden, inst_mask=inst_mask
             )
-            pred_norm = self.downstream.sample_actions_euler(ctx["H"], ctx["G"], num_steps=self.num_euler_steps)
+            if self.use_rtc and self.prev_chunk_norm is not None:
+                H_a = self.downstream.action_horizon
+                rem = max(0, H_a - self.rtc_replan_steps)
+                prev_shifted = torch.zeros_like(self.prev_chunk_norm)
+                weights = torch.zeros((1, H_a, 1), device=self.device, dtype=torch.float32)
+                if rem > 0:
+                    prev_shifted[:, :rem, :] = self.prev_chunk_norm[:, self.rtc_replan_steps :, :]
+                    # Linearly decaying guidance weights over the remaining overlap
+                    weights[0, :rem, 0] = torch.linspace(1.0, 0.25, rem, device=self.device)
+                pred_norm = self.downstream.sample_actions_euler_rtc(
+                    ctx["H"],
+                    ctx["G"],
+                    previous=prev_shifted,
+                    weights=weights,
+                    max_guidance=self.rtc_max_guidance,
+                    num_steps=self.num_euler_steps,
+                )
+            else:
+                pred_norm = self.downstream.sample_actions_euler(ctx["H"], ctx["G"], num_steps=self.num_euler_steps)
 
         self.prev_feats = (b17_cur, b23_cur)
         self.prev_state = st_t
+        self.prev_chunk_norm = pred_norm.detach()
 
         actions = self.norm_stats.denormalize_action(pred_norm[0].float().cpu().numpy())  # [8, 7]
+        if self.binarize_gripper:
+            actions[:, 6] = np.where(actions[:, 6] >= 0.0, 1.0, -1.0)
         return actions
 
 
@@ -91,9 +131,20 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--euler_steps", type=int, default=8)
+    parser.add_argument("--binarize_gripper", action="store_true", default=False)
+    parser.add_argument("--use_rtc", action="store_true", default=False)
+    parser.add_argument("--rtc_replan_steps", type=int, default=4)
+    parser.add_argument("--rtc_max_guidance", type=float, default=3.0)
     args = parser.parse_args()
 
-    policy = Dots2LiberoPolicy(args.ckpt, num_euler_steps=args.euler_steps)
+    policy = Dots2LiberoPolicy(
+        args.ckpt,
+        num_euler_steps=args.euler_steps,
+        binarize_gripper=args.binarize_gripper,
+        use_rtc=args.use_rtc,
+        rtc_replan_steps=args.rtc_replan_steps,
+        rtc_max_guidance=args.rtc_max_guidance,
+    )
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format, *a):

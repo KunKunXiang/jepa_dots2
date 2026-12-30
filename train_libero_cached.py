@@ -259,7 +259,16 @@ def evaluate(
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
-    sums = {"loss_total": 0.0, "loss_pred": 0.0, "loss_flow": 0.0, "loss_sub": 0.0, "z_std": 0.0}
+    sums = {
+        "loss_total": 0.0,
+        "loss_pred": 0.0,
+        "loss_flow": 0.0,
+        "loss_sub": 0.0,
+        "loss_var": 0.0,
+        "z_std": 0.0,
+        "z_cos_sim": 0.0,
+        "attn_entropy": 0.0,
+    }
     n_batches = 0
     mae_list = []
 
@@ -320,6 +329,7 @@ def main():
     parser.add_argument("--cache_dir", default="/home/zju/dots2_so101/cache_vjepa_libero_spatial_5hz")
     parser.add_argument("--run_dir", default="/home/zju/dots2_so101/runs/dots2_libero_spatial_5hz_v1")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--stride", type=int, default=4)
     parser.add_argument("--val_demos_per_task", type=int, default=2)
     parser.add_argument("--microbatch", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=8)
@@ -328,6 +338,13 @@ def main():
     parser.add_argument("--lr_lora", type=float, default=2e-5)
     parser.add_argument("--lr_downstream", type=float, default=1e-4)
     parser.add_argument("--weight_decay", type=float, default=0.01)
+    parser.add_argument("--w_pred", type=float, default=1.0)
+    parser.add_argument("--w_sub", type=float, default=0.10)
+    parser.add_argument("--w_var", type=float, default=0.25)
+    parser.add_argument("--w_attn_ent", type=float, default=0.01)
+    parser.add_argument("--no_detach_target_z", action="store_true", default=False)
+    parser.add_argument("--feat_noise_std", type=float, default=0.02)
+    parser.add_argument("--state_noise_std", type=float, default=0.01)
     parser.add_argument("--eval_every", type=int, default=300)
     parser.add_argument("--log_every", type=int, default=25)
     parser.add_argument("--grad_ckpt", action="store_true", default=False)
@@ -346,9 +363,9 @@ def main():
         args.dataset_dir, val_demos_per_task=args.val_demos_per_task
     )
     # 170 demos * 145MB ~ 24.6GB RAM (fits 100% of each 160-demo 1/3-chunk -> ~99.5% hit rate, >35GB RAM headroom)
-    train_ds = CachedLiberoDataset(train_demos, args.cache_dir, norm_stats, stride=4, action_horizon=8, cache_maxsize=170)
-    val_ds = CachedLiberoDataset(val_demos, args.cache_dir, norm_stats, stride=4, action_horizon=8, cache_maxsize=1)
-    print(f"Cached LIBERO-Spatial ready: train={len(train_ds)} 5Hz windows ({len(train_demos)} demos), val={len(val_ds)} windows ({len(val_demos)} demos)", flush=True)
+    train_ds = CachedLiberoDataset(train_demos, args.cache_dir, norm_stats, stride=args.stride, action_horizon=8, cache_maxsize=170)
+    val_ds = CachedLiberoDataset(val_demos, args.cache_dir, norm_stats, stride=args.stride, action_horizon=8, cache_maxsize=1)
+    print(f"Cached LIBERO-Spatial ready: train={len(train_ds)} windows (stride={args.stride}, {len(train_demos)} demos), val={len(val_ds)} windows ({len(val_demos)} demos)", flush=True)
 
     with open(os.path.join(args.run_dir, "norm_stats.json"), "w") as f:
         json.dump(norm_stats.to_dict(), f, indent=2)
@@ -359,7 +376,15 @@ def main():
 
     vlm = WAMQwenLoRABackbone(lora_r=32, gradient_checkpointing=args.grad_ckpt, dtype=torch.bfloat16).to(device)
     downstream = Dots2Downstream(num_views=2, state_dim=8, action_dim=7, action_horizon=8).to(device, dtype=torch.bfloat16)
-    loss_fn = Dots2JointLoss(w_region=0.0, sigreg_seed=args.seed).to(device)
+    loss_fn = Dots2JointLoss(
+        w_pred=args.w_pred,
+        w_sub=args.w_sub,
+        w_region=0.0,
+        w_var=args.w_var,
+        w_attn_ent=args.w_attn_ent,
+        detach_target_z=not args.no_detach_target_z,
+        sigreg_seed=args.seed,
+    ).to(device)
 
     lora_params = [p for p in vlm.parameters() if p.requires_grad]
     down_params = [p for p in downstream.parameters() if p.requires_grad]
@@ -418,7 +443,16 @@ def main():
     micro_step = 0
     t0 = time.time()
     start_update = update_step
-    acc_metrics = {"loss_total": 0.0, "loss_pred": 0.0, "loss_flow": 0.0, "loss_sub": 0.0, "z_std": 0.0}
+    acc_metrics = {
+        "loss_total": 0.0,
+        "loss_pred": 0.0,
+        "loss_flow": 0.0,
+        "loss_sub": 0.0,
+        "loss_var": 0.0,
+        "z_std": 0.0,
+        "z_cos_sim": 0.0,
+        "attn_entropy": 0.0,
+    }
 
     vlm.train()
     downstream.train()
@@ -444,6 +478,16 @@ def main():
             clean_2 = batch["clean_actions_2"].to(device, dtype=torch.bfloat16, non_blocking=True)
             actions_8 = batch["actions_8"].to(device, dtype=torch.bfloat16, non_blocking=True)
             instructions = batch["instructions"]
+
+            # Light feature/proprio noise prevents memorizing static cached frames (sim & real agnostic)
+            if args.feat_noise_std > 0.0:
+                b17_prev = b17_prev + torch.randn_like(b17_prev) * args.feat_noise_std
+                b23_prev = b23_prev + torch.randn_like(b23_prev) * args.feat_noise_std
+                b17_cur = b17_cur + torch.randn_like(b17_cur) * args.feat_noise_std
+                b23_cur = b23_cur + torch.randn_like(b23_cur) * args.feat_noise_std
+            if args.state_noise_std > 0.0:
+                state_prev = state_prev + torch.randn_like(state_prev) * args.state_noise_std
+                state_cur = state_cur + torch.randn_like(state_cur) * args.state_noise_std
 
             B = actions_8.shape[0]
             eps = torch.randn_like(actions_8)
@@ -497,7 +541,10 @@ def main():
                                 "train/loss_flow": rec["loss_flow"],
                                 "train/loss_pred": rec["loss_pred"],
                                 "train/loss_sub": rec["loss_sub"],
+                                "train/loss_var": rec["loss_var"],
                                 "train/z_std": rec["z_std"],
+                                "train/z_cos_sim": rec["z_cos_sim"],
+                                "train/attn_entropy": rec["attn_entropy"],
                                 "train/grad_norm": rec["grad_norm"],
                                 "train/lr_down": rec["lr_down"],
                                 "sys/upd_per_s": rec["upd_per_s"],
@@ -508,9 +555,9 @@ def main():
                     print(
                         f"[upd {update_step:5d}/{args.max_updates}] "
                         f"tot={rec['loss_total']:.4f} flow={rec['loss_flow']:.4f} "
-                        f"pred={rec['loss_pred']:.4f} sub={rec['loss_sub']:.4f} "
-                        f"z_std={rec['z_std']:.3f} gnorm={rec['grad_norm']:.2f} "
-                        f"({rec['upd_per_s']:.3f} upd/s, {rec['peak_gb']:.2f}GB)",
+                        f"pred={rec['loss_pred']:.4f} var={rec['loss_var']:.3f} "
+                        f"z_std={rec['z_std']:.3f} z_cos={rec['z_cos_sim']:.3f} H={rec['attn_entropy']:.2f} "
+                        f"gnorm={rec['grad_norm']:.2f} ({rec['upd_per_s']:.3f} upd/s, {rec['peak_gb']:.2f}GB)",
                         flush=True,
                     )
 
@@ -528,7 +575,10 @@ def main():
                                 "val/loss_flow": val_res["val_loss_flow"],
                                 "val/loss_pred": val_res["val_loss_pred"],
                                 "val/loss_sub": val_res["val_loss_sub"],
+                                "val/loss_var": val_res["val_loss_var"],
                                 "val/z_std": val_res["val_z_std"],
+                                "val/z_cos_sim": val_res["val_z_cos_sim"],
+                                "val/attn_entropy": val_res["val_attn_entropy"],
                                 "val/action_mae": val_res["val_action_mae"],
                                 "val/pos_mae": val_res["val_pos_mae"],
                                 "val/rot_mae": val_res["val_rot_mae"],
@@ -538,7 +588,8 @@ def main():
                         )
                     print(
                         f"  >>> [VAL @ {update_step}] flow={val_res['val_loss_flow']:.4f} "
-                        f"pred={val_res['val_loss_pred']:.4f} "
+                        f"pred={val_res['val_loss_pred']:.4f} z_std={val_res['val_z_std']:.3f} "
+                        f"z_cos={val_res['val_z_cos_sim']:.3f} H={val_res['val_attn_entropy']:.2f} "
                         f"MAE={val_res['val_action_mae']:.4f} "
                         f"(pos={val_res['val_pos_mae']:.4f}, rot={val_res['val_rot_mae']:.4f}, grip={val_res['val_gripper_mae']:.4f})",
                         flush=True,

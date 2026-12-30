@@ -128,7 +128,16 @@ def evaluate(
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
 
-    sums = {"loss_total": 0.0, "loss_pred": 0.0, "loss_flow": 0.0, "loss_sub": 0.0, "z_std": 0.0}
+    sums = {
+        "loss_total": 0.0,
+        "loss_pred": 0.0,
+        "loss_flow": 0.0,
+        "loss_sub": 0.0,
+        "loss_var": 0.0,
+        "z_std": 0.0,
+        "z_cos_sim": 0.0,
+        "attn_entropy": 0.0,
+    }
     n_batches = 0
     mae_rad_list = []
 
@@ -207,6 +216,13 @@ def main():
     parser.add_argument("--resume", type=str, default=None, help="Path to checkpoint (.pt) to resume from")
     parser.add_argument("--region_labels", type=str, default=None, help="Optional SAM3 region labels .pt")
     parser.add_argument("--w_region", type=float, default=0.10)
+    parser.add_argument("--w_pred", type=float, default=1.0)
+    parser.add_argument("--w_sub", type=float, default=0.10)
+    parser.add_argument("--w_var", type=float, default=0.25)
+    parser.add_argument("--w_attn_ent", type=float, default=0.0)
+    parser.add_argument("--no_detach_target_z", action="store_true", default=False)
+    parser.add_argument("--feat_noise_std", type=float, default=0.02)
+    parser.add_argument("--state_noise_std", type=float, default=0.01)
     parser.add_argument("--swanlab_project", type=str, default="dots2_so101")
     parser.add_argument("--swanlab_name", type=str, default=None)
     parser.add_argument("--swanlab_id", type=str, default=None)
@@ -257,7 +273,15 @@ def main():
 
     vlm = WAMQwenLoRABackbone(lora_r=32, gradient_checkpointing=args.grad_ckpt, dtype=torch.bfloat16).to(device)
     downstream = Dots2Downstream(num_views=args.num_views, state_dim=6, action_dim=6, action_horizon=8).to(device, dtype=torch.bfloat16)
-    loss_fn = Dots2JointLoss(w_region=args.w_region, sigreg_seed=args.seed).to(device)
+    loss_fn = Dots2JointLoss(
+        w_pred=args.w_pred,
+        w_sub=args.w_sub,
+        w_region=args.w_region,
+        w_var=args.w_var,
+        w_attn_ent=args.w_attn_ent,
+        detach_target_z=not args.no_detach_target_z,
+        sigreg_seed=args.seed,
+    ).to(device)
 
     lora_params = [p for p in vlm.parameters() if p.requires_grad]
     down_params = [p for p in downstream.parameters() if p.requires_grad]
@@ -323,7 +347,18 @@ def main():
     micro_step = 0
     t0 = time.time()
     start_update = update_step
-    acc_metrics = {"loss_total": 0.0, "loss_pred": 0.0, "loss_flow": 0.0, "loss_sub": 0.0, "loss_region": 0.0, "region_valid_count": 0.0, "z_std": 0.0}
+    acc_metrics = {
+        "loss_total": 0.0,
+        "loss_pred": 0.0,
+        "loss_flow": 0.0,
+        "loss_sub": 0.0,
+        "loss_var": 0.0,
+        "loss_region": 0.0,
+        "region_valid_count": 0.0,
+        "z_std": 0.0,
+        "z_cos_sim": 0.0,
+        "attn_entropy": 0.0,
+    }
 
     vlm.train()
     downstream.train()
@@ -350,6 +385,15 @@ def main():
         region_mask = batch["region_mask"].to(device, non_blocking=True)
         region_valid = batch["region_valid"].to(device, non_blocking=True)
         instructions = batch["instructions"]
+
+        if args.feat_noise_std > 0.0:
+            b17_prev = b17_prev + torch.randn_like(b17_prev) * args.feat_noise_std
+            b23_prev = b23_prev + torch.randn_like(b23_prev) * args.feat_noise_std
+            b17_cur = b17_cur + torch.randn_like(b17_cur) * args.feat_noise_std
+            b23_cur = b23_cur + torch.randn_like(b23_cur) * args.feat_noise_std
+        if args.state_noise_std > 0.0:
+            state_prev = state_prev + torch.randn_like(state_prev) * args.state_noise_std
+            state_cur = state_cur + torch.randn_like(state_cur) * args.state_noise_std
 
         B = actions_8.shape[0]
         eps = torch.randn_like(actions_8)
@@ -408,9 +452,12 @@ def main():
                             "train/loss_flow": rec["loss_flow"],
                             "train/loss_pred": rec["loss_pred"],
                             "train/loss_sub": rec["loss_sub"],
+                            "train/loss_var": rec["loss_var"],
                             "train/loss_region": rec["loss_region"],
                             "train/region_valid_count": rec["region_valid_count"],
                             "train/z_std": rec["z_std"],
+                            "train/z_cos_sim": rec["z_cos_sim"],
+                            "train/attn_entropy": rec["attn_entropy"],
                             "train/grad_norm": rec["grad_norm"],
                             "train/lr_down": rec["lr_down"],
                             "sys/upd_per_s": rec["upd_per_s"],
@@ -421,10 +468,10 @@ def main():
                 print(
                     f"[upd {update_step:5d}/{args.max_updates}] "
                     f"tot={rec['loss_total']:.4f} flow={rec['loss_flow']:.4f} "
-                    f"pred={rec['loss_pred']:.4f} sub={rec['loss_sub']:.4f} "
+                    f"pred={rec['loss_pred']:.4f} var={rec['loss_var']:.3f} "
                     f"reg={rec['loss_region']:.3f}(n={int(rec['region_valid_count'])}) "
-                    f"z_std={rec['z_std']:.3f} gnorm={rec['grad_norm']:.2f} "
-                    f"({rec['upd_per_s']:.2f} upd/s, {rec['peak_gb']:.2f}GB)",
+                    f"z_std={rec['z_std']:.3f} z_cos={rec['z_cos_sim']:.3f} H={rec['attn_entropy']:.2f} "
+                    f"gnorm={rec['grad_norm']:.2f} ({rec['upd_per_s']:.2f} upd/s, {rec['peak_gb']:.2f}GB)",
                     flush=True,
                 )
 
@@ -442,7 +489,10 @@ def main():
                             "val/loss_flow": val_res["val_loss_flow"],
                             "val/loss_pred": val_res["val_loss_pred"],
                             "val/loss_sub": val_res["val_loss_sub"],
+                            "val/loss_var": val_res["val_loss_var"],
                             "val/z_std": val_res["val_z_std"],
+                            "val/z_cos_sim": val_res["val_z_cos_sim"],
+                            "val/attn_entropy": val_res["val_attn_entropy"],
                             "val/action_mae_rad": val_res["val_action_mae_rad"],
                             "val/action_mae_deg": val_res["val_action_mae_deg"],
                             "val/gripper_mae_rad": val_res["val_gripper_mae_rad"],
@@ -451,7 +501,8 @@ def main():
                     )
                 print(
                     f"  >>> [VAL @ {update_step}] flow={val_res['val_loss_flow']:.4f} "
-                    f"pred={val_res['val_loss_pred']:.4f} sub={val_res['val_loss_sub']:.4f} "
+                    f"pred={val_res['val_loss_pred']:.4f} z_std={val_res['val_z_std']:.3f} "
+                    f"z_cos={val_res['val_z_cos_sim']:.3f} H={val_res['val_attn_entropy']:.2f} "
                     f"MAE={val_res['val_action_mae_rad']:.4f} rad ({val_res['val_action_mae_deg']:.2f} deg) "
                     f"gripper={val_res['val_gripper_mae_rad']:.4f} rad",
                     flush=True,
