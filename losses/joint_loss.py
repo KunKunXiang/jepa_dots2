@@ -22,6 +22,7 @@ class Dots2JointLoss(nn.Module):
         detach_target_z: bool = False,
         var_target_std: float = 0.5,
         sigreg_seed: int = 7,
+        sigreg_queue_size: int = 0,
     ):
         super().__init__()
         self.w_pred = w_pred
@@ -32,7 +33,12 @@ class Dots2JointLoss(nn.Module):
         self.w_attn_ent = w_attn_ent
         self.detach_target_z = detach_target_z
         self.var_target_std = var_target_std
-        self.sigreg = SubspaceSIGReg(dim=latent_dim, num_subspaces=8, seed=sigreg_seed)
+        self.sigreg = SubspaceSIGReg(
+            dim=latent_dim,
+            num_subspaces=8,
+            seed=sigreg_seed,
+            queue_size=sigreg_queue_size,
+        )
 
     def compute_var_floor_loss(
         self,
@@ -115,7 +121,7 @@ class Dots2JointLoss(nn.Module):
         region_masks: torch.Tensor | None = None,
         region_valid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        # 1. L_pred: MSE (optionally detaching target_z_future to prevent small-batch representation collapse)
+        # 1. L_pred: MSE (optionally detaching target_z_future)
         target_z = target_z_future.detach().float() if self.detach_target_z else target_z_future.float()
         pred_err = (pred_z_future.float() - target_z) ** 2  # [B, V, 192]
         if future_valid_mask is not None:

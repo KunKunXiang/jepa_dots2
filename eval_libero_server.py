@@ -1,7 +1,10 @@
 """Lightweight local HTTP policy server for JEPA Dots 2 LIBERO closed-loop evaluation.
 
-Runs in the `lerobot` conda env (GPU) and serves `/reset` and `/infer` over 127.0.0.1
-so the lightweight `libero_sim/.venv` EGL client can run closed-loop rollouts.
+Supports:
+- EMA checkpoint weights (`--use_ema`, auto-enabled when EMA weights exist in checkpoint)
+- Exact t-1 observation history when client sends `prev_agentview_b64`/`prev_wrist_b64`/`prev_state`
+  (matches 20Hz training t_prev = t-1 even when replan_steps > 1!)
+- Optional gripper binarization (`--binarize_gripper`) and RTC guidance (`--use_rtc`).
 """
 
 import argparse
@@ -32,6 +35,7 @@ class Dots2LiberoPolicy:
         use_rtc: bool = False,
         rtc_replan_steps: int = 4,
         rtc_max_guidance: float = 3.0,
+        use_ema: bool = True,
     ):
         self.device = torch.device(device)
         self.num_euler_steps = num_euler_steps
@@ -47,10 +51,19 @@ class Dots2LiberoPolicy:
         self.vlm = WAMQwenLoRABackbone(lora_r=32, gradient_checkpointing=False, dtype=torch.bfloat16).to(self.device)
         self.downstream = Dots2Downstream(**cfg).to(self.device, dtype=torch.bfloat16)
 
+        loaded_ema = False
+        if use_ema and "ema_lora_state_dict" in ckpt and "ema_downstream_state_dict" in ckpt:
+            lora_sd = ckpt["ema_lora_state_dict"]
+            down_sd = ckpt["ema_downstream_state_dict"]
+            loaded_ema = True
+        else:
+            lora_sd = ckpt["lora_state_dict"]
+            down_sd = ckpt["downstream_state_dict"]
+
         vlm_params = dict(self.vlm.named_parameters())
-        for k, v in ckpt["lora_state_dict"].items():
+        for k, v in lora_sd.items():
             vlm_params[k].data.copy_(v.to(device=self.device, dtype=vlm_params[k].dtype))
-        self.downstream.load_state_dict(ckpt["downstream_state_dict"], strict=True)
+        self.downstream.load_state_dict(down_sd, strict=True)
         self.vlm.eval()
         self.downstream.eval()
 
@@ -59,7 +72,7 @@ class Dots2LiberoPolicy:
         self.prev_chunk_norm = None
         print(
             f"Loaded Dots2 LIBERO policy from {ckpt_path} (update={ckpt['update_step']}, "
-            f"binarize_gripper={binarize_gripper}, use_rtc={use_rtc})",
+            f"ema={loaded_ema}, binarize_gripper={binarize_gripper}, use_rtc={use_rtc})",
             flush=True,
         )
 
@@ -69,13 +82,18 @@ class Dots2LiberoPolicy:
         self.prev_chunk_norm = None
 
     @torch.inference_mode()
-    def infer(self, agentview_u8: np.ndarray, wrist_u8: np.ndarray, state_8: np.ndarray, instruction: str) -> np.ndarray:
-        """Note: agentview_u8 & wrist_u8 are raw OpenGL images (will be rotated 180 deg inside _preprocess_libero_img)."""
+    def infer(
+        self,
+        agentview_u8: np.ndarray,
+        wrist_u8: np.ndarray,
+        state_8: np.ndarray,
+        instruction: str,
+        prev_agentview_u8: np.ndarray | None = None,
+        prev_wrist_u8: np.ndarray | None = None,
+        prev_state_8: np.ndarray | None = None,
+    ) -> np.ndarray:
         img_cur = np.stack(
-            [
-                _preprocess_libero_img(agentview_u8, 384),
-                _preprocess_libero_img(wrist_u8, 384),
-            ],
+            [_preprocess_libero_img(agentview_u8, 384), _preprocess_libero_img(wrist_u8, 384)],
             axis=0,
         )  # [2, 3, 384, 384]
         img_t = torch.from_numpy(img_cur).unsqueeze(0).to(self.device, dtype=torch.bfloat16)
@@ -83,13 +101,26 @@ class Dots2LiberoPolicy:
         st_t = torch.from_numpy(st_norm).unsqueeze(0).to(self.device, dtype=torch.bfloat16)
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            b17_cur, b23_cur = self.vjepa(img_t)
-            if self.prev_feats is None:
-                b17_prev, b23_prev = b17_cur, b23_cur
-                st_prev = st_t
+            if prev_agentview_u8 is not None and prev_wrist_u8 is not None and prev_state_8 is not None:
+                img_prev = np.stack(
+                    [_preprocess_libero_img(prev_agentview_u8, 384), _preprocess_libero_img(prev_wrist_u8, 384)],
+                    axis=0,
+                )
+                img_prev_t = torch.from_numpy(img_prev).unsqueeze(0).to(self.device, dtype=torch.bfloat16)
+                pair = torch.cat([img_prev_t, img_t], dim=0)  # [2, 2, 3, 384, 384]
+                b17_p, b23_p = self.vjepa(pair)
+                b17_prev, b17_cur = b17_p[0:1], b17_p[1:2]
+                b23_prev, b23_cur = b23_p[0:1], b23_p[1:2]
+                st_prev_norm = self.norm_stats.normalize_state(prev_state_8.astype(np.float32))
+                st_prev = torch.from_numpy(st_prev_norm).unsqueeze(0).to(self.device, dtype=torch.bfloat16)
             else:
-                b17_prev, b23_prev = self.prev_feats
-                st_prev = self.prev_state
+                b17_cur, b23_cur = self.vjepa(img_t)
+                if self.prev_feats is None:
+                    b17_prev, b23_prev = b17_cur, b23_cur
+                    st_prev = st_t
+                else:
+                    b17_prev, b23_prev = self.prev_feats
+                    st_prev = self.prev_state
 
             inst_hidden, inst_mask = self.vlm.encode_instruction_with_vision(b23_cur, [instruction])
             ctx = self.downstream.build_context(
@@ -102,15 +133,11 @@ class Dots2LiberoPolicy:
                 weights = torch.zeros((1, H_a, 1), device=self.device, dtype=torch.float32)
                 if rem > 0:
                     prev_shifted[:, :rem, :] = self.prev_chunk_norm[:, self.rtc_replan_steps :, :]
-                    # Linearly decaying guidance weights over the remaining overlap
                     weights[0, :rem, 0] = torch.linspace(1.0, 0.25, rem, device=self.device)
                 pred_norm = self.downstream.sample_actions_euler_rtc(
-                    ctx["H"],
-                    ctx["G"],
-                    previous=prev_shifted,
-                    weights=weights,
-                    max_guidance=self.rtc_max_guidance,
-                    num_steps=self.num_euler_steps,
+                    ctx["H"], ctx["G"],
+                    previous=prev_shifted, weights=weights,
+                    max_guidance=self.rtc_max_guidance, num_steps=self.num_euler_steps,
                 )
             else:
                 pred_norm = self.downstream.sample_actions_euler(ctx["H"], ctx["G"], num_steps=self.num_euler_steps)
@@ -135,6 +162,7 @@ def main():
     parser.add_argument("--use_rtc", action="store_true", default=False)
     parser.add_argument("--rtc_replan_steps", type=int, default=4)
     parser.add_argument("--rtc_max_guidance", type=float, default=3.0)
+    parser.add_argument("--no_ema", action="store_true", default=False)
     args = parser.parse_args()
 
     policy = Dots2LiberoPolicy(
@@ -144,6 +172,7 @@ def main():
         use_rtc=args.use_rtc,
         rtc_replan_steps=args.rtc_replan_steps,
         rtc_max_guidance=args.rtc_max_guidance,
+        use_ema=not args.no_ema,
     )
 
     class Handler(BaseHTTPRequestHandler):
@@ -161,7 +190,16 @@ def main():
                 ag = np.frombuffer(base64.b64decode(body["agentview_b64"]), dtype=np.uint8).reshape(h, w, 3)
                 wr = np.frombuffer(base64.b64decode(body["wrist_b64"]), dtype=np.uint8).reshape(h, w, 3)
                 st = np.array(body["state"], dtype=np.float32)
-                actions = policy.infer(ag, wr, st, body["instruction"])
+                prev_ag = (
+                    np.frombuffer(base64.b64decode(body["prev_agentview_b64"]), dtype=np.uint8).reshape(h, w, 3)
+                    if "prev_agentview_b64" in body else None
+                )
+                prev_wr = (
+                    np.frombuffer(base64.b64decode(body["prev_wrist_b64"]), dtype=np.uint8).reshape(h, w, 3)
+                    if "prev_wrist_b64" in body else None
+                )
+                prev_st = np.array(body["prev_state"], dtype=np.float32) if "prev_state" in body else None
+                actions = policy.infer(ag, wr, st, body["instruction"], prev_ag, prev_wr, prev_st)
                 resp = {"actions": actions.tolist()}
             else:
                 self.send_response(404)
