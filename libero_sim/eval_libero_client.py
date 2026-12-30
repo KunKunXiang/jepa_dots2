@@ -46,16 +46,18 @@ def main():
     parser.add_argument("--resolution", type=int, default=128)
     parser.add_argument("--video_dir", default="/home/zju/dots2_so101/runs/dots2_libero_spatial_v1/eval_videos")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--task_ids", type=str, default="", help="Optional comma-separated task IDs subset, e.g. '6,7'")
     args = parser.parse_args()
 
     os.makedirs(args.video_dir, exist_ok=True)
     bddl_root = "/home/zju/dots2_so101/libero_sim/LIBERO/libero/libero/bddl_files"
     suite = benchmark.get_benchmark_dict()[args.task_suite]()
 
+    task_ids = [int(x.strip()) for x in args.task_ids.split(",") if x.strip()] if args.task_ids else list(range(suite.n_tasks))
     total_eps, total_succ = 0, 0
     per_task_results = []
 
-    for task_id in range(suite.n_tasks):
+    for task_id in task_ids:
         task = suite.get_task(task_id)
         init_states = suite.get_task_init_states(task_id)
         bddl_path = os.path.join(bddl_root, task.problem_folder, task.bddl_file)
@@ -132,7 +134,8 @@ def main():
     overall = total_succ / max(1, total_eps) * 100.0
     print("=" * 70, flush=True)
     print(f"OVERALL LIBERO-SPATIAL SUCCESS: {total_succ}/{total_eps} ({overall:.2f}%)", flush=True)
-    summary_p = os.path.join(args.video_dir, "eval_summary.json")
+    summary_name = f"eval_summary_{args.task_ids.replace(',', '_')}.json" if args.task_ids else "eval_summary.json"
+    summary_p = os.path.join(args.video_dir, summary_name)
     with open(summary_p, "w") as f:
         json.dump({"overall_pct": round(overall, 2), "total_succ": total_succ, "total_eps": total_eps, "tasks": per_task_results}, f, indent=2)
 
