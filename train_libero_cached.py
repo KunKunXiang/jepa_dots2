@@ -83,7 +83,7 @@ def load_libero_meta_and_stats(dataset_dir: str, val_demos_per_task: int = 2):
 
 
 class CachedLiberoDataset(Dataset):
-    """Reads pre-cached 5Hz (stride=4) V-JEPA 2.1 features per LIBERO demo."""
+    """Reads pre-cached V-JEPA 2.1 features per LIBERO demo with decoupled cache stride & window_dt."""
 
     def __init__(
         self,
@@ -91,23 +91,39 @@ class CachedLiberoDataset(Dataset):
         cache_dir: str,
         norm_stats: NormStats,
         stride: int = 4,
+        window_dt: int = 4,
         action_horizon: int = 8,
         cache_maxsize: int = 280,
+        region_labels_path: str | None = None,
+        region_tol_frames: int = 2,
     ):
+        assert window_dt % stride == 0, f"window_dt ({window_dt}) must be divisible by stride ({stride})"
         self.demos = demos
         self.cache_dir = cache_dir
         self.norm_stats = norm_stats
         self.stride = stride
+        self.window_dt = window_dt
+        self.dt_k = window_dt // stride
         self.action_horizon = action_horizon
+        self.region_tol_frames = region_tol_frames
 
-        # Grid indices: g = 0, 4, 8, ...
-        # Valid window at grid pos k >= 1 where t = k*stride satisfies t + action_horizon <= T
-        # and t + stride < T (so t_fut = t + stride is on the cached grid)
+        self.region_labels: dict[tuple[int, int, int], dict] = {}
+        self.demo_region_frames: dict[tuple[int, int], list[int]] = {}
+        if region_labels_path and os.path.exists(region_labels_path):
+            raw = torch.load(region_labels_path, map_location="cpu", weights_only=False)
+            self.region_labels = raw.get("labels", {})
+            for (ti, di, fi) in self.region_labels.keys():
+                self.demo_region_frames.setdefault((int(ti), int(di)), []).append(int(fi))
+            for k_demo in self.demo_region_frames:
+                self.demo_region_frames[k_demo].sort()
+
+        # Valid window at grid pos k >= dt_k where t = k*stride satisfies t + action_horizon <= T
+        # and k + dt_k < n_grid (so t_fut = t + window_dt is on the cached grid)
         self.windows: list[tuple[int, int]] = []  # (demo_list_idx, grid_pos_k)
         for idx, d in enumerate(self.demos):
             T = len(d["action"])
             n_grid = (T - 1) // stride + 1
-            for k in range(1, n_grid - 1):
+            for k in range(self.dt_k, n_grid - self.dt_k):
                 t = k * stride
                 if t + action_horizon <= T:
                     self.windows.append((idx, k))
@@ -119,6 +135,20 @@ class CachedLiberoDataset(Dataset):
         d = torch.load(p, map_location="cpu", weights_only=True)
         return d["b17"], d["b23"]
 
+    def _lookup_region(self, task_idx: int, demo_idx: int, t_cur: int) -> tuple[torch.Tensor, torch.Tensor]:
+        key = (task_idx, demo_idx, t_cur)
+        if key in self.region_labels:
+            rec = self.region_labels[key]
+            return rec["mask"], rec["valid"]
+        if self.region_tol_frames > 0:
+            frames = self.demo_region_frames.get((task_idx, demo_idx))
+            if frames:
+                best_f = min(frames, key=lambda f: abs(f - t_cur))
+                if abs(best_f - t_cur) <= self.region_tol_frames:
+                    rec = self.region_labels[(task_idx, demo_idx, best_f)]
+                    return rec["mask"], rec["valid"]
+        return torch.zeros((2, 1152), dtype=torch.float32), torch.zeros((2,), dtype=torch.bool)
+
     def __len__(self) -> int:
         return len(self.windows)
 
@@ -127,7 +157,7 @@ class CachedLiberoDataset(Dataset):
         d = self.demos[di]
         b17, b23 = self._load_cache(d["task_idx"], d["demo_idx"])
 
-        t_prev = (k - 1) * self.stride
+        t_prev = (k - self.dt_k) * self.stride
         t_cur = k * self.stride
 
         state_prev = self.norm_stats.normalize_state(d["state"][t_prev])
@@ -135,18 +165,21 @@ class CachedLiberoDataset(Dataset):
         actions_8 = self.norm_stats.normalize_action(d["action"][t_cur : t_cur + self.action_horizon])
         # 2 clean control tokens summarizing the 4 steps from t_cur -> t_cur + 4
         clean_2 = np.stack([actions_8[0:2].mean(axis=0), actions_8[2:4].mean(axis=0)], axis=0)
+        reg_mask, reg_valid = self._lookup_region(d["task_idx"], d["demo_idx"], t_cur)
 
         return {
-            "b17_prev": b17[k - 1],
-            "b23_prev": b23[k - 1],
+            "b17_prev": b17[k - self.dt_k],
+            "b23_prev": b23[k - self.dt_k],
             "b17_cur": b17[k],
             "b23_cur": b23[k],
-            "b17_fut": b17[k + 1],
-            "b23_fut": b23[k + 1],
+            "b17_fut": b17[k + self.dt_k],
+            "b23_fut": b23[k + self.dt_k],
             "state_prev": torch.from_numpy(state_prev),
             "state_cur": torch.from_numpy(state_cur),
             "actions_8": torch.from_numpy(actions_8),
             "clean_actions_2": torch.from_numpy(clean_2),
+            "region_mask": reg_mask,
+            "region_valid": reg_valid,
             "instruction": d["instruction"],
         }
 
@@ -207,6 +240,8 @@ def collate_cached(items: list[dict]) -> dict:
         "state_cur": torch.stack([x["state_cur"] for x in items]),
         "actions_8": torch.stack([x["actions_8"] for x in items]),
         "clean_actions_2": torch.stack([x["clean_actions_2"] for x in items]),
+        "region_mask": torch.stack([x["region_mask"] for x in items]),
+        "region_valid": torch.stack([x["region_valid"] for x in items]),
         "instructions": [x["instruction"] for x in items],
     }
 
@@ -268,6 +303,7 @@ def evaluate(
         "z_std": 0.0,
         "z_cos_sim": 0.0,
         "attn_entropy": 0.0,
+        "ag_mass": 0.0,
     }
     n_batches = 0
     mae_list = []
@@ -311,7 +347,10 @@ def evaluate(
         mae_list.append(np.abs(pred_act - gt_act).mean(axis=(0, 1)))
 
         for k in sums:
-            sums[k] += metrics[k]
+            if k == "ag_mass":
+                sums[k] += float(out["attn_weights"][:, :, :576].float().sum(dim=-1).mean().item())
+            else:
+                sums[k] += metrics[k]
         n_batches += 1
 
     res = {f"val_{k}": v / max(1, n_batches) for k, v in sums.items()}
@@ -329,7 +368,12 @@ def main():
     parser.add_argument("--cache_dir", default="/home/zju/dots2_so101/cache_vjepa_libero_spatial_5hz")
     parser.add_argument("--run_dir", default="/home/zju/dots2_so101/runs/dots2_libero_spatial_5hz_v1")
     parser.add_argument("--seed", type=int, default=7)
-    parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--stride", type=int, default=4, help="Cached frame stride (1=20Hz, 2=10Hz, 4=5Hz)")
+    parser.add_argument("--window_dt", type=int, default=4, help="Temporal delta in 20Hz frames for prev/fut (4=0.2s matching replan_steps=4)")
+    parser.add_argument("--num_chunks", type=int, default=3, help="Number of demo chunks per epoch for RAM cache locality")
+    parser.add_argument("--cache_maxsize", type=int, default=170, help="LRU demo cache size in host RAM")
+    parser.add_argument("--region_labels", type=str, default=None, help="Optional SAM3 region labels .pt")
+    parser.add_argument("--w_region", type=float, default=0.0)
     parser.add_argument("--val_demos_per_task", type=int, default=2)
     parser.add_argument("--microbatch", type=int, default=8)
     parser.add_argument("--grad_accum", type=int, default=8)
@@ -363,15 +407,26 @@ def main():
     train_demos, val_demos, norm_stats = load_libero_meta_and_stats(
         args.dataset_dir, val_demos_per_task=args.val_demos_per_task
     )
-    # 170 demos * 145MB ~ 24.6GB RAM (fits 100% of each 160-demo 1/3-chunk -> ~99.5% hit rate, >35GB RAM headroom)
-    train_ds = CachedLiberoDataset(train_demos, args.cache_dir, norm_stats, stride=args.stride, action_horizon=8, cache_maxsize=170)
-    val_ds = CachedLiberoDataset(val_demos, args.cache_dir, norm_stats, stride=args.stride, action_horizon=8, cache_maxsize=1)
-    print(f"Cached LIBERO-Spatial ready: train={len(train_ds)} windows (stride={args.stride}, {len(train_demos)} demos), val={len(val_ds)} windows ({len(val_demos)} demos)", flush=True)
+    train_ds = CachedLiberoDataset(
+        train_demos, args.cache_dir, norm_stats,
+        stride=args.stride, window_dt=args.window_dt, action_horizon=8,
+        cache_maxsize=args.cache_maxsize, region_labels_path=args.region_labels,
+    )
+    val_ds = CachedLiberoDataset(
+        val_demos, args.cache_dir, norm_stats,
+        stride=args.stride, window_dt=args.window_dt, action_horizon=8,
+        cache_maxsize=1,
+    )
+    print(
+        f"Cached LIBERO-Spatial ready: train={len(train_ds)} windows (stride={args.stride}, dt={args.window_dt}, "
+        f"region_keys={len(train_ds.region_labels)}, {len(train_demos)} demos), val={len(val_ds)} windows ({len(val_demos)} demos)",
+        flush=True,
+    )
 
     with open(os.path.join(args.run_dir, "norm_stats.json"), "w") as f:
         json.dump(norm_stats.to_dict(), f, indent=2)
 
-    train_sampler = ChunkedDemoSampler(train_ds, num_chunks=3, seed=args.seed)
+    train_sampler = ChunkedDemoSampler(train_ds, num_chunks=args.num_chunks, seed=args.seed)
     train_loader = DataLoader(train_ds, batch_size=args.microbatch, sampler=train_sampler, drop_last=True, num_workers=0, pin_memory=True, collate_fn=collate_cached)
     val_loader = DataLoader(val_ds, batch_size=args.microbatch, shuffle=False, drop_last=False, num_workers=0, pin_memory=True, collate_fn=collate_cached)
 
@@ -380,7 +435,7 @@ def main():
     loss_fn = Dots2JointLoss(
         w_pred=args.w_pred,
         w_sub=args.w_sub,
-        w_region=0.0,
+        w_region=args.w_region,
         w_var=args.w_var,
         w_attn_ent=args.w_attn_ent,
         detach_target_z=not args.no_detach_target_z,
@@ -451,9 +506,12 @@ def main():
         "loss_flow": 0.0,
         "loss_sub": 0.0,
         "loss_var": 0.0,
+        "loss_region": 0.0,
+        "region_valid_count": 0.0,
         "z_std": 0.0,
         "z_cos_sim": 0.0,
         "attn_entropy": 0.0,
+        "ag_mass": 0.0,
     }
 
     vlm.train()
@@ -479,6 +537,8 @@ def main():
             state_cur = batch["state_cur"].to(device, dtype=torch.bfloat16, non_blocking=True)
             clean_2 = batch["clean_actions_2"].to(device, dtype=torch.bfloat16, non_blocking=True)
             actions_8 = batch["actions_8"].to(device, dtype=torch.bfloat16, non_blocking=True)
+            region_mask = batch["region_mask"].to(device, non_blocking=True)
+            region_valid = batch["region_valid"].to(device, non_blocking=True)
             instructions = batch["instructions"]
 
             # Light feature/proprio noise prevents memorizing static cached frames (sim & real agnostic)
@@ -508,11 +568,19 @@ def main():
                     out["pred_z_future"], out["target_z_future"],
                     out["pred_velocity"], target_vel,
                     out["z_visual_all"], out["attn_weights"],
+                    region_masks=region_mask,
+                    region_valid=region_valid,
                 )
                 (loss / args.grad_accum).backward()
 
+            ag_m = float(out["attn_weights"][:, :, :576].detach().float().sum(dim=-1).mean().item())
             for k in acc_metrics:
-                acc_metrics[k] += m[k] / args.grad_accum
+                if k == "region_valid_count":
+                    acc_metrics[k] += m[k]
+                elif k == "ag_mass":
+                    acc_metrics[k] += ag_m / args.grad_accum
+                else:
+                    acc_metrics[k] += m[k] / args.grad_accum
             micro_step += 1
 
             if micro_step % args.grad_accum == 0:
@@ -544,9 +612,12 @@ def main():
                                 "train/loss_pred": rec["loss_pred"],
                                 "train/loss_sub": rec["loss_sub"],
                                 "train/loss_var": rec["loss_var"],
+                                "train/loss_region": rec["loss_region"],
+                                "train/region_valid_count": rec["region_valid_count"],
                                 "train/z_std": rec["z_std"],
                                 "train/z_cos_sim": rec["z_cos_sim"],
                                 "train/attn_entropy": rec["attn_entropy"],
+                                "train/ag_mass": rec["ag_mass"],
                                 "train/grad_norm": rec["grad_norm"],
                                 "train/lr_down": rec["lr_down"],
                                 "sys/upd_per_s": rec["upd_per_s"],
@@ -557,8 +628,8 @@ def main():
                     print(
                         f"[upd {update_step:5d}/{args.max_updates}] "
                         f"tot={rec['loss_total']:.4f} flow={rec['loss_flow']:.4f} "
-                        f"pred={rec['loss_pred']:.4f} var={rec['loss_var']:.3f} "
-                        f"z_std={rec['z_std']:.3f} z_cos={rec['z_cos_sim']:.3f} H={rec['attn_entropy']:.2f} "
+                        f"pred={rec['loss_pred']:.4f} reg={rec['loss_region']:.3f}(n={int(rec['region_valid_count'])}) "
+                        f"z_std={rec['z_std']:.3f} z_cos={rec['z_cos_sim']:.3f} H={rec['attn_entropy']:.2f} ag={rec['ag_mass']:.2f} "
                         f"gnorm={rec['grad_norm']:.2f} ({rec['upd_per_s']:.3f} upd/s, {rec['peak_gb']:.2f}GB)",
                         flush=True,
                     )
@@ -589,6 +660,7 @@ def main():
                                 "val/z_std": val_res["val_z_std"],
                                 "val/z_cos_sim": val_res["val_z_cos_sim"],
                                 "val/attn_entropy": val_res["val_attn_entropy"],
+                                "val/ag_mass": val_res["val_ag_mass"],
                                 "val/action_mae": val_res["val_action_mae"],
                                 "val/pos_mae": val_res["val_pos_mae"],
                                 "val/rot_mae": val_res["val_rot_mae"],
@@ -599,7 +671,7 @@ def main():
                     print(
                         f"  >>> [VAL @ {update_step}] flow={val_res['val_loss_flow']:.4f} "
                         f"pred={val_res['val_loss_pred']:.4f} z_std={val_res['val_z_std']:.3f} "
-                        f"z_cos={val_res['val_z_cos_sim']:.3f} H={val_res['val_attn_entropy']:.2f} "
+                        f"z_cos={val_res['val_z_cos_sim']:.3f} H={val_res['val_attn_entropy']:.2f} ag={val_res['val_ag_mass']:.2f} "
                         f"MAE={val_res['val_action_mae']:.4f} "
                         f"(pos={val_res['val_pos_mae']:.4f}, rot={val_res['val_rot_mae']:.4f}, grip={val_res['val_gripper_mae']:.4f})",
                         flush=True,
