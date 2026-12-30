@@ -87,7 +87,26 @@ Key contrast vs v1:
 
 ---
 
-## 5. Reproducing This Experiment
+## 5. Inference-Time Ablations on the 4 Hardest Tasks (`ckpt_4500.pt`)
+
+To isolate inference-time effects on the 4 lowest-scoring tasks (`Task 04, 07, 08, 09`, 200 episodes total), we compared default Euler sampling against `--binarize_gripper` and `--use_rtc`:
+
+| Task | Default (`ckpt_4500`) | `+ RTC + binarize_gripper` | **`+ binarize_gripper` only (no RTC)** | Δ vs Default |
+| :---: | :---: | :---: | :---: | :---: |
+| 04 (top drawer) | **31/50 (62.0%)** | **31/50 (62.0%)** | 28/50 (56.0%) | -6.0% |
+| 07 (on stove) | 33/50 (66.0%) | 34/50 (68.0%) | **36/50 (72.0%)** | **+6.0%** |
+| 08 (next to plate) | 35/50 (70.0%) | 28/50 (56.0%) | **39/50 (78.0%)** | **+8.0%** |
+| 09 (wooden cabinet) | 32/50 (64.0%) | 35/50 (70.0%) | **40/50 (80.0%)** | **+16.0%** |
+| **4-Task Total** | **131/200 (65.5%)** | **128/200 (64.0%)** | **143/200 (71.5%)** | **+6.0% (+12 eps)** |
+
+Takeaways:
+- **`--binarize_gripper` (without RTC)** adds a clean **+6.0%** across the 4 hardest tasks (equivalent to **~79.2%** overall if applied to the full 500-episode suite), eliminating borderline gripper hesitation (`|pred_grip| < 0.5`).
+- **`--use_rtc` hurts synchronous LIBERO simulation** (`-7.5%` vs binarize-only): without real-world inference latency, pulling new chunks toward previous chunks slows down reactive visual correction (Task 08 dropped from `78% → 56%`).
+- Quantitative readout diagnostics on `ckpt_4500.pt` also showed that without `L_region`, `CrossViewTaskReadout` placed `~100%` attention on the wrist view (`ag_mass = 0.00` on 9/10 tasks) — confirming that **SAM3 sparse region supervision (`w_region=0.10`, `w_attn_ent=0.0`)** is the key missing lever for multi-view grounding.
+
+---
+
+## 6. Reproducing This Experiment
 
 ```bash
 # 1. Cache 5Hz V-JEPA 2.1 features (stride=4 on 20Hz LIBERO -> ~70GB, ~12 min on A4000)
@@ -121,7 +140,7 @@ MUJOCO_GL=egl python libero_sim/eval_libero_client.py --server_url http://127.0.
 wait
 ```
 
-## 6. Gap to Paper Reference (96.0%) & Next Steps
+## 7. Gap to Paper Reference (96.0%) & Next Steps
 
 The JEPA Dots 2 paper (`arXiv:2612.36972`) reports **96.0%** on LIBERO-Spatial. Our 5Hz cached run reaches **76.80%** at 4,500 updates under three deliberate constraints:
 1. **5Hz (`stride=4`) caching**: uses only 25% of 20Hz demonstration frames (skipping many 2–4 frame grasp/release contact transitions); switching to `stride=2` or `stride=1` directly increases contact-frame density.

@@ -68,7 +68,7 @@ class Dots2LiberoPolicy:
         self.prev_state = None
         self.prev_chunk_norm = None
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def infer(self, agentview_u8: np.ndarray, wrist_u8: np.ndarray, state_8: np.ndarray, instruction: str) -> np.ndarray:
         """Note: agentview_u8 & wrist_u8 are raw OpenGL images (will be rotated 180 deg inside _preprocess_libero_img)."""
         img_cur = np.stack(
