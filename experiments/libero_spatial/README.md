@@ -11,24 +11,25 @@ All evaluations use identical closed-loop settings:
 - Policy server: `euler_steps=8`, `binarize_gripper=False`, `use_rtc=False`
 - Rollout client: `replan_steps=4` (5Hz replanning on 20Hz LIBERO), `max_steps=220`, `resolution=128`, `seed=7`
 
-| Task | Description | v1 (`2400` upd) | v2 (`3000` upd) | **v2 (`4500` upd)** | Δ (v2@4500 vs v1) |
-| :---: | :--- | :---: | :---: | :---: | :---: |
-| 00 | pick up the black bowl between the plate and the ramekin | 28/50 (56.0%) | 41/50 (82.0%) | **37/50 (74.0%)** | +18.0% |
-| 01 | pick up the black bowl next to the ramekin | 41/50 (82.0%) | 36/50 (72.0%) | **45/50 (90.0%)** | +8.0% |
-| 02 | pick up the black bowl from table center | 40/50 (80.0%) | 47/50 (94.0%) | **49/50 (98.0%)** | +18.0% |
-| 03 | pick up the black bowl on the cookie box | 46/50 (92.0%) | 43/50 (86.0%) | **42/50 (84.0%)** | -8.0% |
-| 04 | pick up the black bowl in the top drawer of the wooden cabinet | 30/50 (60.0%) | 27/50 (54.0%) | **31/50 (62.0%)** | +2.0% |
-| 05 | pick up the black bowl on the ramekin | 23/50 (46.0%) | 39/50 (78.0%) | **39/50 (78.0%)** | **+32.0%** |
-| 06 | pick up the black bowl next to the cookie box | 42/50 (84.0%) | 38/50 (76.0%) | **41/50 (82.0%)** | -2.0% |
-| 07 | pick up the black bowl on the stove | 21/50 (42.0%) | 21/50 (42.0%) | **33/50 (66.0%)** | **+24.0%** |
-| 08 | pick up the black bowl next to the plate | 16/50 (32.0%) | 34/50 (68.0%) | **35/50 (70.0%)** | **+38.0%** |
-| 09 | pick up the black bowl on the wooden cabinet | 34/50 (68.0%) | 28/50 (56.0%) | **32/50 (64.0%)** | -4.0% |
-| **Total** | **LIBERO-Spatial (500 episodes)** | **321/500 (64.20%)** | **354/500 (70.80%)** | **384/500 (76.80%)** | **+12.60%** |
+| Task | Description | v1 (`2400`) | v2 (`3000`) | v2 (`4500`) | **v2 (`4500` + binarize)** | Δ vs v1 |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| 00 | pick up the black bowl between the plate and the ramekin | 28/50 (56.0%) | 41/50 (82.0%) | 37/50 (74.0%) | **35/50 (70.0%)** | +14.0% |
+| 01 | pick up the black bowl next to the ramekin | 41/50 (82.0%) | 36/50 (72.0%) | 45/50 (90.0%) | **42/50 (84.0%)** | +2.0% |
+| 02 | pick up the black bowl from table center | 40/50 (80.0%) | 47/50 (94.0%) | 49/50 (98.0%) | **48/50 (96.0%)** | +16.0% |
+| 03 | pick up the black bowl on the cookie box | 46/50 (92.0%) | 43/50 (86.0%) | 42/50 (84.0%) | **48/50 (96.0%)** | +4.0% |
+| 04 | pick up the black bowl in the top drawer of the wooden cabinet | 30/50 (60.0%) | 27/50 (54.0%) | 31/50 (62.0%) | **28/50 (56.0%)** | -4.0% |
+| 05 | pick up the black bowl on the ramekin | 23/50 (46.0%) | 39/50 (78.0%) | 39/50 (78.0%) | **39/50 (78.0%)** | **+32.0%** |
+| 06 | pick up the black bowl next to the cookie box | 42/50 (84.0%) | 38/50 (76.0%) | 41/50 (82.0%) | **43/50 (86.0%)** | +2.0% |
+| 07 | pick up the black bowl on the stove | 21/50 (42.0%) | 21/50 (42.0%) | 33/50 (66.0%) | **36/50 (72.0%)** | **+30.0%** |
+| 08 | pick up the black bowl next to the plate | 16/50 (32.0%) | 34/50 (68.0%) | 35/50 (70.0%) | **39/50 (78.0%)** | **+46.0%** |
+| 09 | pick up the black bowl on the wooden cabinet | 34/50 (68.0%) | 28/50 (56.0%) | 32/50 (64.0%) | **40/50 (80.0%)** | +12.0% |
+| **Total** | **LIBERO-Spatial (500 episodes)** | **321/500 (64.20%)** | **354/500 (70.80%)** | **384/500 (76.80%)** | **398/500 (79.60%)** | **+15.40%** |
 
 Raw per-task JSON results are archived alongside this log:
 - [`eval_v1_2400.json`](eval_v1_2400.json)
 - [`eval_v2_3000.json`](eval_v2_3000.json)
 - [`eval_v2_4500.json`](eval_v2_4500.json)
+- [`eval_v2_4500_bin.json`](eval_v2_4500_bin.json)
 
 ---
 

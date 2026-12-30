@@ -13,13 +13,30 @@ PyTorch implementation of **JEPA Dots 2** (`arXiv:2612.36972`) for both **LIBERO
 
 Evaluated across all 10 LIBERO-Spatial tasks × 50 official init states (**500 episodes**, 5Hz cached features, no simulator-privileged labels, single RTX A4000 16GB):
 
-| Run | Updates | Anti-Collapse Fixes | Val MAE | LIBERO-Spatial (500 eps) | Worst Task |
+| Run | Updates | Anti-Collapse Fixes | Inference | LIBERO-Spatial (500 eps) | Δ vs v1 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Baseline v1 | 2,400 | No (`z_cos = 0.993`) | 0.1496 | 321 / 500 (**64.20%**) | 32.0% |
-| Improved v2 | 3,000 | Yes (`z_cos = 0.12`) | 0.1464 | 354 / 500 (**70.80%**) | 42.0% |
-| **Improved v2** | **4,500** | **Yes (`z_cos = 0.08`)** | **0.1417** | **384 / 500 (76.80%)** | **62.0%** |
+| Baseline v1 | 2,400 | No (`z_cos = 0.993`) | Default | 321 / 500 (**64.20%**) | — |
+| Improved v2 | 3,000 | Yes (`z_cos = 0.12`) | Default | 354 / 500 (**70.80%**) | +6.60% |
+| Improved v2 | 4,500 | Yes (`z_cos = 0.08`) | Default | 384 / 500 (**76.80%**) | +12.60% |
+| **Improved v2** | **4,500** | **Yes (`z_cos = 0.08`)** | **`--binarize_gripper`** | **398 / 500 (79.60%)** | **+15.40%** |
 
-See the full debugging analysis, per-task breakdown, validation curves, and reproduction commands in **[`experiments/libero_spatial/README.md`](experiments/libero_spatial/README.md)**.
+### Per-Task Breakdown (`v2 @ 4500` + `--binarize_gripper`, 9/10 tasks ≥ 70%)
+
+| Task | Description | v1 (`2400`) | v2 (`4500`) | **v2 (`4500` + binarize)** |
+| :---: | :--- | :---: | :---: | :---: |
+| 00 | pick up the black bowl between the plate and the ramekin | 56.0% | 74.0% | **70.0%** (35/50) |
+| 01 | pick up the black bowl next to the ramekin | 82.0% | 90.0% | **84.0%** (42/50) |
+| 02 | pick up the black bowl from table center | 80.0% | 98.0% | **96.0%** (48/50) |
+| 03 | pick up the black bowl on the cookie box | 92.0% | 84.0% | **96.0%** (48/50) |
+| 04 | pick up the black bowl in the top drawer of the wooden cabinet | 60.0% | 62.0% | **56.0%** (28/50) |
+| 05 | pick up the black bowl on the ramekin | 46.0% | 78.0% | **78.0%** (39/50) |
+| 06 | pick up the black bowl next to the cookie box | 84.0% | 82.0% | **86.0%** (43/50) |
+| 07 | pick up the black bowl on the stove | 42.0% | 66.0% | **72.0%** (36/50) |
+| 08 | pick up the black bowl next to the plate | 32.0% | 70.0% | **78.0%** (39/50) |
+| 09 | pick up the black bowl on the wooden cabinet | 68.0% | 64.0% | **80.0%** (40/50) |
+| **Total** | **LIBERO-Spatial (500 episodes)** | **64.20%** | **76.80%** | **79.60% (398/500)** |
+
+See the full debugging analysis, validation curves, RTC ablation, and reproduction commands in **[`experiments/libero_spatial/README.md`](experiments/libero_spatial/README.md)**.
 
 ## Architecture Overview
 
