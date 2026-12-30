@@ -1,0 +1,33 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Training runs, checkpoints, logs, videos
+runs/
+swanlog/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.mp4
+*.avi
+*.log
+*.pid
+
+# Cached features, datasets, and local metadata
+cache_vjepa*
+!cache_vjepa*.py
+data_meta/
+libero_sim/LIBERO/
+libero_sim/datasets/
+libero_sim/.venv/
+libero_sim/.libero/
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
