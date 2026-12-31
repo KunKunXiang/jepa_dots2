@@ -6,6 +6,7 @@ so the lightweight `libero_sim/.venv` EGL client can run closed-loop rollouts.
 
 import argparse
 import base64
+from collections import deque
 import json
 import os
 import sys
@@ -32,6 +33,7 @@ class Dots2LiberoPolicy:
         use_rtc: bool = False,
         rtc_replan_steps: int = 4,
         rtc_max_guidance: float = 3.0,
+        history_lag: int = 1,
     ):
         self.device = torch.device(device)
         self.num_euler_steps = num_euler_steps
@@ -39,6 +41,7 @@ class Dots2LiberoPolicy:
         self.use_rtc = use_rtc
         self.rtc_replan_steps = rtc_replan_steps
         self.rtc_max_guidance = rtc_max_guidance
+        self.history_lag = max(1, int(history_lag))
         ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
         self.norm_stats = NormStats.from_dict(ckpt["norm_stats"])
         cfg = ckpt.get("model_cfg", {"num_views": 2, "state_dim": 8, "action_dim": 7, "action_horizon": 8})
@@ -54,18 +57,16 @@ class Dots2LiberoPolicy:
         self.vlm.eval()
         self.downstream.eval()
 
-        self.prev_feats = None
-        self.prev_state = None
+        self.history: deque = deque(maxlen=self.history_lag)
         self.prev_chunk_norm = None
         print(
             f"Loaded Dots2 LIBERO policy from {ckpt_path} (update={ckpt['update_step']}, "
-            f"binarize_gripper={binarize_gripper}, use_rtc={use_rtc})",
+            f"binarize_gripper={binarize_gripper}, use_rtc={use_rtc}, history_lag={self.history_lag})",
             flush=True,
         )
 
     def reset(self):
-        self.prev_feats = None
-        self.prev_state = None
+        self.history.clear()
         self.prev_chunk_norm = None
 
     @torch.no_grad()
@@ -84,12 +85,11 @@ class Dots2LiberoPolicy:
 
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             b17_cur, b23_cur = self.vjepa(img_t)
-            if self.prev_feats is None:
+            if len(self.history) == 0:
                 b17_prev, b23_prev = b17_cur, b23_cur
                 st_prev = st_t
             else:
-                b17_prev, b23_prev = self.prev_feats
-                st_prev = self.prev_state
+                b17_prev, b23_prev, st_prev = self.history[0]
 
             inst_hidden, inst_mask = self.vlm.encode_instruction_with_vision(b23_cur, [instruction])
             ctx = self.downstream.build_context(
@@ -115,8 +115,7 @@ class Dots2LiberoPolicy:
             else:
                 pred_norm = self.downstream.sample_actions_euler(ctx["H"], ctx["G"], num_steps=self.num_euler_steps)
 
-        self.prev_feats = (b17_cur, b23_cur)
-        self.prev_state = st_t
+        self.history.append((b17_cur, b23_cur, st_t))
         self.prev_chunk_norm = pred_norm.detach()
 
         actions = self.norm_stats.denormalize_action(pred_norm[0].float().cpu().numpy())  # [8, 7]
@@ -135,6 +134,7 @@ def main():
     parser.add_argument("--use_rtc", action="store_true", default=False)
     parser.add_argument("--rtc_replan_steps", type=int, default=4)
     parser.add_argument("--rtc_max_guidance", type=float, default=3.0)
+    parser.add_argument("--history_lag", type=int, default=1, help="Number of /infer calls back for t_prev (e.g. 2 when replan_steps=2 and window_dt=4)")
     args = parser.parse_args()
 
     policy = Dots2LiberoPolicy(
@@ -144,6 +144,7 @@ def main():
         use_rtc=args.use_rtc,
         rtc_replan_steps=args.rtc_replan_steps,
         rtc_max_guidance=args.rtc_max_guidance,
+        history_lag=args.history_lag,
     )
 
     class Handler(BaseHTTPRequestHandler):
