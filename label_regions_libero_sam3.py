@@ -61,15 +61,21 @@ def pick_best_mask(output: dict, min_area: int = 40, max_area: int = 45000) -> t
     return best_m, max(0.0, best_s)
 
 
-def union_top_masks(
+def pick_disambiguated_target_bowl(
     output: dict,
+    diff_map_384: np.ndarray,
     exclude_mask: np.ndarray | None = None,
-    max_instances: int = 3,
     min_area: int = 40,
-    max_area: int = 30000,
-) -> np.ndarray | None:
+    max_area: int = 25000,
+    min_diff: float = 10.0,
+) -> tuple[np.ndarray | None, float]:
+    """Select the SINGLE candidate bowl mask that actually moved between pre-grasp and post-lift/end.
+
+    Uses only RGB change (no simulator GT): the target bowl disappears from its initial location
+    after being picked up, whereas distractor bowls and ramekins remain stationary.
+    """
     if output is None or output.get("masks") is None:
-        return None
+        return None, 0.0
     masks = output["masks"]
     scores = output.get("scores", None)
     if isinstance(masks, torch.Tensor):
@@ -79,9 +85,9 @@ def union_top_masks(
     if masks.ndim == 4:
         masks = masks[:, 0]
     if masks.shape[0] == 0:
-        return None
+        return None, 0.0
 
-    cands = []
+    best_m, best_diff = None, -1.0
     for i in range(masks.shape[0]):
         m = masks[i] > 0.5
         area = int(m.sum())
@@ -91,16 +97,53 @@ def union_top_masks(
             inter = int((m & exclude_mask).sum())
             if inter / max(1, area) > 0.5:
                 continue
-        s = float(scores[i]) if scores is not None and i < len(scores) else 1.0
-        cands.append((s, m))
+        mean_diff = float(diff_map_384[m].mean())
+        if mean_diff > best_diff:
+            best_diff = mean_diff
+            best_m = m
 
-    if not cands:
+    if best_m is None or best_diff < min_diff:
+        return None, max(0.0, best_diff)
+    return best_m, best_diff
+
+
+def pick_center_bowl(
+    output: dict,
+    exclude_mask: np.ndarray | None = None,
+    min_area: int = 60,
+    max_area: int = 45000,
+    max_center_dist: float = 110.0,
+) -> np.ndarray | None:
+    """For wrist view near grasp: pick the single candidate bowl closest to the gripper/image center."""
+    if output is None or output.get("masks") is None:
         return None
-    cands.sort(key=lambda x: x[0], reverse=True)
-    union = None
-    for _, m in cands[:max_instances]:
-        union = m if union is None else (union | m)
-    return union
+    masks = output["masks"]
+    if isinstance(masks, torch.Tensor):
+        masks = masks.detach().float().cpu().numpy()
+    if masks.ndim == 4:
+        masks = masks[:, 0]
+    if masks.shape[0] == 0:
+        return None
+
+    best_m, best_dist = None, float("inf")
+    for i in range(masks.shape[0]):
+        m = masks[i] > 0.5
+        area = int(m.sum())
+        if area < min_area or area > max_area:
+            continue
+        if exclude_mask is not None:
+            inter = int((m & exclude_mask).sum())
+            if inter / max(1, area) > 0.5:
+                continue
+        ys, xs = np.nonzero(m)
+        cy, cx = float(ys.mean()), float(xs.mean())
+        dist = float(np.hypot(cx - 192.0, cy - 192.0))
+        if dist < best_dist:
+            best_dist = dist
+            best_m = m
+    if best_m is None or best_dist > max_center_dist:
+        return None
+    return best_m
 
 
 def save_overlay(img: Image.Image, m_obj: np.ndarray | None, m_dst: np.ndarray | None, out_path: str):
@@ -124,8 +167,8 @@ def run_export(args):
     files = sorted(glob.glob(os.path.join(args.dataset_dir, "*.hdf5")))
     assert len(files) > 0, f"No .hdf5 files found in {args.dataset_dir}"
 
-    records = []
-    ag_list, wr_list = [], []
+    records = []  # (task_idx, demo_idx, frame_idx, phase: 0=early_pre, 1=near_grasp, 2=post_lift)
+    ag_list, wr_list, diff_list = [], [], []
     t0 = time.time()
 
     for task_idx, fp in enumerate(files):
@@ -137,22 +180,57 @@ def run_export(args):
                 d = h["data"][demo_keys[di]]
                 ag = d["obs"]["agentview_rgb"][:]
                 wr = d["obs"]["eye_in_hand_rgb"][:]
+                ac = d["actions"][:]
                 T = len(ag)
-                if T <= 12:
+                if T <= 20:
                     continue
-                chosen = sorted(set(int(x) for x in np.linspace(4, T - 9, args.frames_per_demo)))
-                for fi in chosen:
-                    records.append((task_idx, di, fi))
+
+                close_idx = np.where(ac[:, 6] > 0.5)[0]
+                t_grasp = int(close_idx[0]) if len(close_idx) else T // 3
+                t_grasp = max(12, min(t_grasp, T - 16))
+                t_lift = min(T - 1, t_grasp + 24)
+                t_end = T - 1
+
+                # Motion-diff reference in upright 128x128: min diff against post-lift & end
+                # (immune to transient arm occlusion over distractor bowls)
+                ag0 = ag[4][::-1, ::-1].astype(np.float32)
+                ag_lift = ag[t_lift][::-1, ::-1].astype(np.float32)
+                ag_end = ag[t_end][::-1, ::-1].astype(np.float32)
+                diff_ref = np.minimum(
+                    np.abs(ag_lift - ag0).mean(axis=-1),
+                    np.abs(ag_end - ag0).mean(axis=-1),
+                ).astype(np.float16)
+
+                # Pre-grasp frames (4): target bowl undisturbed at initial location
+                pre_end = max(8, t_grasp - 4)
+                pre_frames = sorted(set(int(x) for x in np.linspace(4, pre_end, 4)))
+                # Post-lift frames (2): supervise destination (plate) during carry/place
+                post_start = min(T - 9, t_grasp + 16)
+                post_end = max(post_start, T - 9)
+                post_frames = sorted(set(int(x) for x in np.linspace(post_start, post_end, 2)))
+
+                for j, fi in enumerate(pre_frames):
+                    phase = 1 if (j == len(pre_frames) - 1 and (t_grasp - fi) <= 12) else 0
+                    records.append((task_idx, di, fi, phase))
                     ag_list.append(np.ascontiguousarray(ag[fi][::-1, ::-1]))
                     wr_list.append(np.ascontiguousarray(wr[fi][::-1, ::-1]))
+                    diff_list.append(diff_ref)
+                for fi in post_frames:
+                    if fi in pre_frames:
+                        continue
+                    records.append((task_idx, di, fi, 2))
+                    ag_list.append(np.ascontiguousarray(ag[fi][::-1, ::-1]))
+                    wr_list.append(np.ascontiguousarray(wr[fi][::-1, ::-1]))
+                    diff_list.append(diff_ref)
 
     np.savez(
         os.path.join(args.tmp_dir, "keyframes.npz"),
         records=np.array(records, dtype=np.int32),
         ag=np.stack(ag_list, axis=0),
         wr=np.stack(wr_list, axis=0),
+        diff=np.stack(diff_list, axis=0),
     )
-    print(f"Exported {len(records)} sparse keyframes ({len(files)} tasks) in {time.time()-t0:.1f}s -> {args.tmp_dir}/keyframes.npz", flush=True)
+    print(f"Exported {len(records)} disambiguated keyframes ({len(files)} tasks) in {time.time()-t0:.1f}s -> {args.tmp_dir}/keyframes.npz", flush=True)
 
 
 def run_label(args):
@@ -164,6 +242,7 @@ def run_label(args):
     records = data["records"]
     ag_all = data["ag"]
     wr_all = data["wr"]
+    diff_all = data["diff"]
     N = len(records)
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out_path)), exist_ok=True)
@@ -181,15 +260,24 @@ def run_label(args):
         compile=False,
     )
     processor = Sam3Processor(model, device="cuda", confidence_threshold=0.22)
-    print(f"SAM 3.1 loaded in {time.time()-t0:.1f}s; labeling {N} dual-view instants...", flush=True)
+    print(f"SAM 3.1 loaded in {time.time()-t0:.1f}s; labeling {N} disambiguated dual-view instants...", flush=True)
 
     labels = {}
     stats = {"total": 0, "ag_obj": 0, "wr_obj": 0, "ag_dst": 0, "wr_dst": 0, "obj_vis": 0, "dst_vis": 0}
-    saved_overlays = 0
+    overlay_tasks_done = set()
 
     with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
         for i in range(N):
-            task_idx, demo_idx, fi = int(records[i, 0]), int(records[i, 1]), int(records[i, 2])
+            task_idx, demo_idx, fi, phase = (
+                int(records[i, 0]),
+                int(records[i, 1]),
+                int(records[i, 2]),
+                int(records[i, 3]),
+            )
+            diff_384 = np.asarray(
+                Image.fromarray(diff_all[i].astype(np.float32)).resize((384, 384), Image.BILINEAR),
+                dtype=np.float32,
+            )
             m_obj_views, m_dst_views = [], []
             raw_vis = {}
 
@@ -202,11 +290,25 @@ def run_label(args):
                 if m_dst is None:
                     m_dst, _ = pick_best_mask(processor.set_text_prompt("plate", st))
 
-                processor.confidence_threshold = 0.22
-                m_obj = union_top_masks(processor.set_text_prompt("small bowl", st), exclude_mask=m_dst, max_instances=3)
-                if m_obj is None:
-                    processor.confidence_threshold = 0.18
-                    m_obj = union_top_masks(processor.set_text_prompt("bowl", st), exclude_mask=m_dst, max_instances=3)
+                m_obj = None
+                if vname == "ag" and phase in (0, 1):
+                    # Pre-grasp agentview: pick the SINGLE bowl that moved (disambiguated by RGB diff)
+                    processor.confidence_threshold = 0.20
+                    m_obj, _ = pick_disambiguated_target_bowl(
+                        processor.set_text_prompt("small bowl", st), diff_384, exclude_mask=m_dst
+                    )
+                    if m_obj is None:
+                        processor.confidence_threshold = 0.16
+                        m_obj, _ = pick_disambiguated_target_bowl(
+                            processor.set_text_prompt("bowl", st), diff_384, exclude_mask=m_dst
+                        )
+                elif vname == "wr" and phase == 1:
+                    # Near-grasp wrist: target bowl is centered right in front of the gripper
+                    processor.confidence_threshold = 0.22
+                    m_obj = pick_center_bowl(processor.set_text_prompt("small bowl", st), exclude_mask=m_dst)
+                    if m_obj is None:
+                        processor.confidence_threshold = 0.18
+                        m_obj = pick_center_bowl(processor.set_text_prompt("bowl", st), exclude_mask=m_dst)
 
                 p_obj = mask_to_patch24(m_obj) if m_obj is not None else np.zeros(576, dtype=np.float32)
                 p_dst = mask_to_patch24(m_dst) if m_dst is not None else np.zeros(576, dtype=np.float32)
@@ -232,11 +334,11 @@ def run_label(args):
                 "valid": torch.tensor([vis_obj, vis_dst], dtype=torch.bool),
             }
 
-            if saved_overlays < 10 and demo_idx == 0 and fi == int(records[0, 2]):
+            if demo_idx == 0 and phase == 0 and task_idx not in overlay_tasks_done:
                 for vname in ("ag", "wr"):
                     pil, mo, md = raw_vis[vname]
                     save_overlay(pil, mo, md, os.path.join(args.overlay_dir, f"t{task_idx:02d}_d000_f{fi:03d}_{vname}.png"))
-                saved_overlays += 1
+                overlay_tasks_done.add(task_idx)
 
             if (i + 1) % 250 == 0 or (i + 1) == N:
                 elapsed = time.time() - t0
