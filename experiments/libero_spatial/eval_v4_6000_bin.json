@@ -1,0 +1,80 @@
+{
+  "checkpoint": "/home/zju/dots2_so101/runs/dots2_libero_spatial_5hz_v4/ckpt_6000.pt",
+  "binarize_gripper": true,
+  "use_rtc": false,
+  "overall_pct": 77.2,
+  "total_succ": 386,
+  "total_eps": 500,
+  "tasks": [
+    {
+      "task_id": 0,
+      "language": "pick up the black bowl between the plate and the ramekin and place it on the plate",
+      "success": 27,
+      "trials": 50,
+      "rate_pct": 54.0
+    },
+    {
+      "task_id": 1,
+      "language": "pick up the black bowl next to the ramekin and place it on the plate",
+      "success": 46,
+      "trials": 50,
+      "rate_pct": 92.0
+    },
+    {
+      "task_id": 2,
+      "language": "pick up the black bowl from table center and place it on the plate",
+      "success": 48,
+      "trials": 50,
+      "rate_pct": 96.0
+    },
+    {
+      "task_id": 3,
+      "language": "pick up the black bowl on the cookie box and place it on the plate",
+      "success": 48,
+      "trials": 50,
+      "rate_pct": 96.0
+    },
+    {
+      "task_id": 4,
+      "language": "pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate",
+      "success": 16,
+      "trials": 50,
+      "rate_pct": 32.0
+    },
+    {
+      "task_id": 5,
+      "language": "pick up the black bowl on the ramekin and place it on the plate",
+      "success": 37,
+      "trials": 50,
+      "rate_pct": 74.0
+    },
+    {
+      "task_id": 6,
+      "language": "pick up the black bowl next to the cookie box and place it on the plate",
+      "success": 50,
+      "trials": 50,
+      "rate_pct": 100.0
+    },
+    {
+      "task_id": 7,
+      "language": "pick up the black bowl on the stove and place it on the plate",
+      "success": 33,
+      "trials": 50,
+      "rate_pct": 66.0
+    },
+    {
+      "task_id": 8,
+      "language": "pick up the black bowl next to the plate and place it on the plate",
+      "success": 42,
+      "trials": 50,
+      "rate_pct": 84.0
+    },
+    {
+      "task_id": 9,
+      "language": "pick up the black bowl on the wooden cabinet and place it on the plate",
+      "success": 39,
+      "trials": 50,
+      "rate_pct": 78.0
+    }
+  ]
+}
